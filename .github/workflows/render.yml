@@ -1,0 +1,68 @@
+name: render-short
+# Cukup unggah 2 file ke repo (root): Dina_Render_Paket.zip dan .github/workflows/render.yml (file ini). Zip diekstrak otomatis oleh workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:   {description: 'stills = 16 foto uji, video = semua frame', default: 'stills', type: choice, options: [stills, video]}
+      shards: {description: 'jumlah job paralel (maks 20 di akun gratis)', default: '20', type: choice, options: ['10', '20']}
+      start_frame: {description: 'render ulang mulai frame ini saja. 0 = semua', default: '0', type: string}
+      reuse_run: {description: 'OPSIONAL (dengan start_frame > 0): nomor run lama yang frame sebelum start_frame-nya dipakai ulang', default: '', type: string}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: {matrix: '${{ steps.m.outputs.matrix }}'}
+    steps:
+      - id: m
+        run: |
+          python3 - <<'PY' >> $GITHUB_OUTPUT
+          import json
+          n = 1 if '${{ inputs.mode }}' == 'stills' else int('${{ inputs.shards }}'); frames = 2859; st = int('${{ inputs.start_frame }}' or 0); per = -(-(frames - st) // n)
+          print('matrix=' + json.dumps({'include': [{'i': i, 'a': st + i * per, 'b': min(frames - 1, st + (i + 1) * per - 1)} for i in range(n) if st + i * per < frames]}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy: {fail-fast: false, matrix: '${{ fromJson(needs.plan.outputs.matrix) }}'}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak paket
+        run: unzip -q Dina_Render_Paket.zip -d work
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - name: three.js + Chromium + font
+        working-directory: work
+        run: |
+          (cd web && (npm ci || npm install))
+          npx --yes playwright@1.49.0 install --with-deps chromium
+          echo "CHROME=$(find ~/.cache/ms-playwright -name chrome -type f | head -1)" >> $GITHUB_ENV
+          sudo apt-get install -y fonts-dejavu-core
+      - name: Render (frame ${{ matrix.a }}-${{ matrix.b }})
+        working-directory: work/cartoon
+        run: |
+          if [ "${{ inputs.mode }}" = "stills" ]; then
+            node make.mjs ../scene/dina.js ../out/stills.png --at 3,10,12,16,22,27,31,38,44,48,54,58,66,72,80,92
+          else
+            node make.mjs ../scene/dina.js ../out/frames --range ${{ matrix.a }},${{ matrix.b }}
+          fi
+      - uses: actions/upload-artifact@v4
+        with: {name: 'shard-${{ matrix.i }}', path: work/out/, compression-level: 0}
+  merge:
+    if: ${{ inputs.mode == 'video' }}
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q Dina_Render_Paket.zip -d work && sudo apt-get install -y ffmpeg fonts-dejavu-core libass9 && pip install numpy
+      - name: Frame lama (run sebelumnya)
+        if: ${{ inputs.reuse_run != '' }}
+        uses: actions/download-artifact@v4
+        with: {path: shards, pattern: 'shard-*', merge-multiple: true, run-id: '${{ inputs.reuse_run }}', github-token: '${{ github.token }}'}
+      - name: Frame baru (run ini, menimpa yang lama)
+        uses: actions/download-artifact@v4
+        with: {path: shards, pattern: 'shard-*', merge-multiple: true}
+      - name: Gabung frame + suara + SFX + subtitle
+        run: |
+          ls shards/frames | wc -l
+          bash work/tools/assemble.sh shards/frames work/narasi.wav work/scene/sync.json work/gags.json short.mp4
+      - uses: actions/upload-artifact@v4
+        with: {name: short, path: short.mp4}
